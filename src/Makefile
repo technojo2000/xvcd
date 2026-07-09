@@ -1,67 +1,28 @@
 #
-# Makefile for building xvcd
+# Makefile for building xvcd with wiringPi GPIO bit-bang JTAG
 #
+# GPIO pins can be overridden on the command line:
 #
-# Default options: USE_ASYNC and USE_LIBFTDI1
+#    make GPIO_TCK=11 GPIO_TDI=10 GPIO_TDO=9 GPIO_TMS=25
 #
-#
-# libftdi1 is a newer version of the libftdi library and is the
-# default library to build against. However, if you want to build
-# against the older libftdi library, run make with the USE_LIBFTDI=0
-# argument, like:
-#
-#    make USE_LIBFTDI=0
-#
-# If want to build with the synchronous ftdi_write function, which may
-# make JTAG accesses really, really slow, use the USE_SYNC=0 argument:
-#
-#    make USE_SYNC=0
-#
-# Both options can be combined, if desired:
-#
-#    make USE_SYNC=0 USE_LIBFTDI=0
-#
-#
-# If desire to change the USB Latency Timer value from the default
-# defined in io_ftdi.c, can do so by supplying it on the make command
-# line as seen below where the latency timer is being set to 6 ms. A
-# lower number may make the JTAG programming finish quicker but could
-# have a determental impact on the host system as it has to also
-# service the other USB devices. In some cases, the host system may
-# not be able to handle the default value and you may desire to
-# increase this value.
-#
-#    make LATENCY_TIMER=6
-#
-
 
 O ?= .
 OBJ ?= $(O)/obj
 
-BUILD_FLAGS=-Werror -Wall -Os
+CFLAGS = -Werror -Wall -Os
+LDFLAGS = -ldl
 
-# Can change LATENCY_TIMER value by including it on the make command as: LATENCY_TIMER=12
-ifdef LATENCY_TIMER
-   LATENCY=-DLATENCY_TIMER=$(LATENCY_TIMER)
-else
-   LATENCY=
+ifdef GPIO_TCK
+   CFLAGS += -DGPIO_TCK=$(GPIO_TCK)
 endif
-
-
-# Want USE_ASYNC to be the default
-ifdef USE_SYNC
-   SYNC=-UUSE_ASYNC
-else
-   SYNC=-DUSE_ASYNC
+ifdef GPIO_TDI
+   CFLAGS += -DGPIO_TDI=$(GPIO_TDI)
 endif
-
-# Want libftdi1 to be the default
-ifdef USE_LIBFTDI
-   CFLAGS=$(BUILD_FLAGS) $(LATENCY) $(SYNC) -UUSE_LIBFTDI1
-   LDFLAGS=$(BUILD_FLAGS) -lftdi
-else
-   CFLAGS=$(BUILD_FLAGS) $(LATENCY) $(SYNC) -DUSE_LIBFTDI1
-   LDFLAGS=$(BUILD_FLAGS) -lftdi1
+ifdef GPIO_TDO
+   CFLAGS += -DGPIO_TDO=$(GPIO_TDO)
+endif
+ifdef GPIO_TMS
+   CFLAGS += -DGPIO_TMS=$(GPIO_TMS)
 endif
 
 all: $(O) $(O)/xvcd
@@ -74,8 +35,13 @@ $(O):
 $(OBJ):
 	mkdir -p $(OBJ)
 
-$(O)/xvcd: $(OBJ)/io_ftdi.o $(OBJ)/xvcd.o
+$(O)/xvcd: $(OBJ)/io_wiringpi.o $(OBJ)/xvcd.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-$(OBJ)/%.o: %.c $(OBJ) io_ftdi.h
+$(OBJ)/%.o: %.c $(OBJ) io_wiringpi.h
 	$(CC) -c $< -o $@ $(CFLAGS)
+
+clean:
+	rm -rf $(OBJ) $(O)/xvcd
+
+.PHONY: clean
