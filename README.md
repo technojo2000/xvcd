@@ -11,6 +11,7 @@ This is a daemon that listens to "xilinx_xvc" (xilinx virtual cable) traffic and
 - RPi 5 running Debian/Raspberry Pi OS (64-bit)
 - wiringPi library installed (`libwiringPi.so` must be loadable) (version that supports RPi5)
 - GCC toolchain for building from source
+- zig v0.16.0, when building with zig
 
 ### Installing wiringPi
 
@@ -71,9 +72,15 @@ GPIO 6 ---- INPUT -------------<---- TDO (data OUT OF the target)
 This means on the probe side, "TDI" is an output and "TDO" is an input - which can be counterintuitive.
 
 ## Building
+### Building with GCC
 
 ```bash
 make clean && make
+```
+
+### Building with Zig
+```bash
+zig build
 ```
 
 ## Usage
