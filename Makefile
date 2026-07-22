@@ -1,7 +1,5 @@
-O=$(shell pwd)/bin
-
 all:
-	$(MAKE) -C src O=$(O)
+	zig build
 
 clean:
-	$(MAKE) -C src O=$(O) clean
+	rm -rf bin .zig-cache

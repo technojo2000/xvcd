@@ -4,9 +4,12 @@
 #include <string.h>
 #include <time.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <errno.h>
 
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/tcp.h>
 #include <netinet/in.h>
 #include <ifaddrs.h>
@@ -20,9 +23,9 @@
 // TMS and TDI vectors are each this size (combined = 2x this value).
 #define VECTOR_IN_SZ 2048
 
-static int jtag_state;
 static int vlevel = 0;
 static volatile int running = 1;
+static int32_t saved_client_period = 0;
 
 static void handle_signal(int sig)
 {
@@ -58,6 +61,8 @@ enum
 	num_states
 };
 
+static int jtag_state = test_logic_reset;
+
 static int jtag_step(int state, int tms)
 {
 	static const int next_state[num_states][2] =
@@ -82,6 +87,30 @@ static int jtag_step(int state, int tms)
 			[update_ir] = {run_test_idle, select_dr_scan}};
 
 	return next_state[state][tms];
+}
+
+static const char *jtag_state_name(int state)
+{
+	switch (state)
+	{
+	case test_logic_reset: return "test_logic_reset";
+	case run_test_idle:    return "run_test_idle";
+	case select_dr_scan:   return "select_dr_scan";
+	case capture_dr:       return "capture_dr";
+	case shift_dr:         return "shift_dr";
+	case exit1_dr:         return "exit1_dr";
+	case pause_dr:         return "pause_dr";
+	case exit2_dr:         return "exit2_dr";
+	case update_dr:        return "update_dr";
+	case select_ir_scan:   return "select_ir_scan";
+	case capture_ir:       return "capture_ir";
+	case shift_ir:         return "shift_ir";
+	case exit1_ir:         return "exit1_ir";
+	case pause_ir:         return "pause_ir";
+	case exit2_ir:         return "exit2_ir";
+	case update_ir:        return "update_ir";
+	default:               return "unknown";
+	}
 }
 
 int32_t getInt32(unsigned char *data)
@@ -128,6 +157,26 @@ static int sread(int fd, void *target, int len)
 	return 1;
 }
 
+static void log_write(const char *level, const char *fmt, ...)
+{
+	char timestamp[32];
+	struct timeval tv;
+	struct tm tm;
+
+	gettimeofday(&tv, NULL);
+	localtime_r(&tv.tv_sec, &tm);
+	strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S", &tm);
+
+	fprintf(stderr, "[%s.%03ld] [%s] ", timestamp, tv.tv_usec / 1000, level);
+
+	va_list args;
+	va_start(args, fmt);
+	vfprintf(stderr, fmt, args);
+	va_end(args);
+
+	fprintf(stderr, "\n");
+}
+
 //
 // handle_data(fd) handles JTAG shift instructions.
 //   To allow multiple programs to access the JTAG chain
@@ -159,13 +208,13 @@ int handle_data(int fd, unsigned long frequency)
 			memcpy(result, xvcInfo, strlen(xvcInfo));
 			if (write(fd, result, strlen(xvcInfo)) != strlen(xvcInfo))
 			{
-				perror("write");
+				log_write("ERROR", "write: %s", strerror(errno));
 				return 1;
 			}
 			if (vlevel > 0)
 			{
-				printf("%u : Received command: 'getinfo'\n", (int)time(NULL));
-				printf("\t Replied with %s\n", xvcInfo);
+				log_write("INFO", "Received command: 'getinfo'");
+				log_write("INFO", "Replied with %s", xvcInfo);
 			}
 			break;
 		}
@@ -177,36 +226,36 @@ int handle_data(int fd, unsigned long frequency)
 			// Convert the 4-byte little endian integer after "settck:" to be an integer
 			int32_t period, actPeriod;
 
-			// if frequency argument is non-0, use it instead of the
-			// period from the settck: command
+			period = getInt32((unsigned char *)cmd + 5);
+
 			if (frequency == 0)
 			{
-				period = getInt32((unsigned char *)cmd + 5);
+				actPeriod = io_set_period((unsigned int)period);
+
+				if (actPeriod < 0)
+				{
+					log_write("ERROR", "Error while setting the JTAG TCK period");
+					actPeriod = period;
+				}
 			}
 			else
 			{
-				period = 1000000000 / frequency;
-			}
-
-			actPeriod = io_set_period((unsigned int)period);
-
-			if (actPeriod < 0)
-			{
-				fprintf(stderr, "Error while setting the JTAG TCK period\n");
-				actPeriod = period; /* on error, simply echo back the period value so client while not try to change it*/
+				saved_client_period = period;
+				actPeriod = 1000000000 / frequency;
+				log_write("DEBUG", "TCK period overridden (%lu Hz), client requested %d ns", frequency, period);
 			}
 
 			putInt32(result, actPeriod);
 
 			if (write(fd, result, 4) != 4)
 			{
-				perror("write");
+				log_write("ERROR", "write: %s", strerror(errno));
 				return 1;
 			}
 			if (vlevel > 0)
 			{
-				printf("%u : Received command: 'settck'\n", (int)time(NULL));
-				printf("\t Replied with '%d'\n\n", actPeriod);
+				log_write("INFO", "Received command: 'settck'");
+				log_write("INFO", "Replied with '%d'", actPeriod);
 			}
 			break;
 		}
@@ -216,19 +265,19 @@ int handle_data(int fd, unsigned long frequency)
 				return 1;
 			if (vlevel > 1)
 			{
-				printf("%u : Received command: 'shift'\n", (int)time(NULL));
+				log_write("DEBUG", "Received command: 'shift'");
 			}
 		}
 		else
 		{
 
-			fprintf(stderr, "invalid cmd '%s'\n", cmd);
+			log_write("ERROR", "invalid cmd '%s'", cmd);
 			return 1;
 		}
 
 		if (sread(fd, cmd + 6, 4) != 1)
 		{
-			fprintf(stderr, "reading length failed\n");
+			log_write("ERROR", "reading length failed");
 			return 1;
 		}
 
@@ -238,13 +287,13 @@ int handle_data(int fd, unsigned long frequency)
 		int nr_bytes = (len + 7) / 8;
 		if (nr_bytes * 2 > sizeof(buffer))
 		{
-			fprintf(stderr, "buffer size exceeded\n");
+			log_write("ERROR", "buffer size exceeded");
 			return 1;
 		}
 
 		if (sread(fd, buffer, nr_bytes * 2) != 1)
 		{
-			fprintf(stderr, "reading data failed\n");
+			log_write("ERROR", "reading data failed");
 			return 1;
 		}
 
@@ -252,20 +301,21 @@ int handle_data(int fd, unsigned long frequency)
 
 		if (vlevel > 2)
 		{
-			printf("\tNumber of Bits  : %d\n", len);
-			printf("\tNumber of Bytes : %d \n", nr_bytes);
+			log_write("DEBUG", "Number of Bits  : %d", len);
+			log_write("DEBUG", "Number of Bytes : %d", nr_bytes);
 
 			if (vlevel > 3)
 			{
-				int i;
-				printf("TMS#");
-				for (i = 0; i < nr_bytes; ++i)
-					printf("%02x ", buffer[i]);
-				printf("\n");
-				printf("TDI#");
-				for (; i < nr_bytes * 2; ++i)
-					printf("%02x ", buffer[i]);
-				printf("\n");
+				int i, pos;
+				char hex[256];
+				pos = snprintf(hex, sizeof(hex), "TMS#");
+				for (i = 0; i < nr_bytes && pos < (int)sizeof(hex) - 4; ++i)
+					pos += snprintf(hex + pos, sizeof(hex) - pos, " %02x", buffer[i]);
+				log_write("DEBUG", "%s", hex);
+				pos = snprintf(hex, sizeof(hex), "TDI#");
+				for (; i < nr_bytes * 2 && pos < (int)sizeof(hex) - 4; ++i)
+					pos += snprintf(hex + pos, sizeof(hex) - pos, " %02x", buffer[i]);
+				log_write("DEBUG", "%s", hex);
 			}
 		}
 
@@ -286,7 +336,7 @@ int handle_data(int fd, unsigned long frequency)
 		if ((jtag_state == exit1_ir && len == 5 && buffer[0] == 0x17) || (jtag_state == exit1_dr && len == 4 && buffer[0] == 0x0b))
 		{
 			if (vlevel > 0)
-				printf("ignoring bogus jtag state movement in jtag_state %d\n", jtag_state);
+				log_write("DEBUG", "ignoring bogus jtag state movement in jtag_state %d (%s)", jtag_state, jtag_state_name(jtag_state));
 		}
 		else
 		{
@@ -304,29 +354,30 @@ int handle_data(int fd, unsigned long frequency)
 			}
 			if (io_scan(buffer, buffer + nr_bytes, result, len) < 0)
 			{
-				fprintf(stderr, "io_scan failed\n");
+				log_write("ERROR", "io_scan failed");
 				exit(1);
 			}
 
 			if (vlevel > 3)
 			{
-				int i;
-				printf("TDO#");
-				for (i = 0; i < nr_bytes; ++i)
-					printf("%02x ", result[i]);
-				printf("\n");
+				int i, pos;
+				char hex[256];
+				pos = snprintf(hex, sizeof(hex), "TDO#");
+				for (i = 0; i < nr_bytes && pos < (int)sizeof(hex) - 4; ++i)
+					pos += snprintf(hex + pos, sizeof(hex) - pos, " %02x", result[i]);
+				log_write("DEBUG", "%s", hex);
 			}
 		}
 
 		if (write(fd, result, nr_bytes) != nr_bytes)
 		{
-			perror("write");
+			log_write("ERROR", "write: %s", strerror(errno));
 			return 1;
 		}
 
 		if (vlevel > 1)
 		{
-			printf("jtag state %d\n", jtag_state);
+			log_write("DEBUG", "jtag state %d (%s)", jtag_state, jtag_state_name(jtag_state));
 		}
 	} while (!(seen_tlr && jtag_state == run_test_idle));
 	return 0;
@@ -378,7 +429,7 @@ int main(int argc, char **argv)
 		case '?':
 			fprintf(stderr, "usage: %s [-v] [-f frequency] [-p port] [-c tck] [-d tdi] [-o tdo] [-m tms] [-t trstb] [-r]\n\n", *argv);
 			fprintf(stderr, "          -v: verbosity, increase verbosity by adding more v's\n");
-			fprintf(stderr, "          -f: frequency in Hz, force TCK frequency. If set to 0, set from settck commands sent by client. (default = 0)\n");
+			fprintf(stderr, "          -f: frequency in Hz, force TCK frequency. Set to 0 to use client settck commands. (default = 0)\n");
 			fprintf(stderr, "          -p: TCP port, TCP port to listen for connections from client (default = %d)\n", port);
 			fprintf(stderr, "          -c: BCM GPIO pin for TCK (default = %d)\n", DEFAULT_TCK);
 			fprintf(stderr, "          -d: BCM GPIO pin for TDI (default = %d)\n", DEFAULT_TDI);
@@ -391,18 +442,21 @@ int main(int argc, char **argv)
 
 	if (vlevel > 0)
 	{
-		printf("verbosity level is %d\n", vlevel);
+		log_write("INFO", "verbosity level is %d", vlevel);
 	}
 
 	if (io_init(&pins, frequency, vlevel))
 	{
-		fprintf(stderr, "io_init failed\n");
+		log_write("ERROR", "io_init failed");
 		return 1;
 	}
 
+	if (frequency != 0)
+		log_write("INFO", "TCK frequency forced to %lu Hz, client settck commands will be ignored", frequency);
+
 	if (clear_only)
 	{
-		printf("Resetting all pins to tristate...\n");
+		log_write("INFO", "Resetting all pins to tristate...");
 		io_close();
 		return 0;
 	}
@@ -418,7 +472,7 @@ int main(int argc, char **argv)
 
 	if (s < 0)
 	{
-		perror("socket");
+		log_write("ERROR", "socket: %s", strerror(errno));
 		return 1;
 	}
 
@@ -431,13 +485,13 @@ int main(int argc, char **argv)
 
 	if (bind(s, (struct sockaddr *)&address, sizeof(address)) < 0)
 	{
-		perror("bind");
+		log_write("ERROR", "bind: %s", strerror(errno));
 		return 1;
 	}
 
 	if (listen(s, 0) < 0)
 	{
-		perror("listen");
+		log_write("ERROR", "listen: %s", strerror(errno));
 		return 1;
 	}
 
@@ -450,7 +504,7 @@ int main(int argc, char **argv)
 	maxfd = s;
 
 	if (vlevel > 0)
-		printf("waiting for connection on port %d...\n", port);
+		log_write("INFO", "waiting for connection on port %d...", port);
 
 	while (running)
 	{
@@ -465,7 +519,7 @@ int main(int argc, char **argv)
 		{
 			if (!running)
 				break;
-			perror("select");
+			log_write("ERROR", "select: %s", strerror(errno));
 			break;
 		}
 
@@ -484,15 +538,15 @@ int main(int argc, char **argv)
 
 					newfd = accept(s, (struct sockaddr *)&address, &nsize);
 					if (vlevel > 0)
-						printf("connection accepted - fd %d\n", newfd);
+						log_write("INFO", "connection accepted - fd %d", newfd);
 					if (newfd < 0)
 					{
-						perror("accept");
+						log_write("ERROR", "accept: %s", strerror(errno));
 					}
 					else
 					{
 						if (vlevel > 0)
-							printf("setting TCP_NODELAY to 1\n");
+							log_write("INFO", "setting TCP_NODELAY to 1");
 						int flag = 1;
 						int optResult = setsockopt(newfd,
 												   IPPROTO_TCP,
@@ -500,7 +554,7 @@ int main(int argc, char **argv)
 												   (char *)&flag,
 												   sizeof(int));
 						if (optResult < 0)
-							perror("TCP_NODELAY error");
+							log_write("ERROR", "TCP_NODELAY: %s", strerror(errno));
 						if (newfd > maxfd)
 						{
 							maxfd = newfd;
@@ -508,6 +562,10 @@ int main(int argc, char **argv)
 						FD_SET(newfd, &conn);
 						io_deassert_trst();
 						usleep(10000); // 10ms settle after TRST release
+						io_tap_reset();
+						jtag_state = test_logic_reset;
+						if (vlevel > 0)
+							log_write("INFO", "TAP reset via TMS sequence");
 					}
 				}
 				//
@@ -520,10 +578,12 @@ int main(int argc, char **argv)
 					//
 
 					if (vlevel > 0)
-						printf("connection closed - fd %d\n", fd);
+						log_write("INFO", "connection closed - fd %d", fd);
 					close(fd);
 					FD_CLR(fd, &conn);
+					io_tap_reset();
 					io_assert_trst();
+					jtag_state = test_logic_reset;
 				}
 			}
 			//
@@ -532,14 +592,25 @@ int main(int argc, char **argv)
 			else if (FD_ISSET(fd, &except))
 			{
 				if (vlevel > 0)
-					printf("connection aborted - fd %d\n", fd);
+					log_write("INFO", "connection aborted - fd %d", fd);
 				close(fd);
 				FD_CLR(fd, &conn);
+				io_tap_reset();
 				io_assert_trst();
+				jtag_state = test_logic_reset;
 				if (fd == s)
 					break;
 			}
 		}
+	}
+
+	//
+	// Close all open connections on exit.
+	//
+	for (i = 0; i <= maxfd; ++i)
+	{
+		if (FD_ISSET(i, &conn))
+			close(i);
 	}
 
 	//

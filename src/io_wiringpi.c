@@ -3,6 +3,8 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <stdarg.h>
+#include <sys/time.h>
 
 #include "io_wiringpi.h"
 
@@ -45,6 +47,26 @@ static inline void jtag_delay(void)
 	}
 }
 
+static void log_write(const char *level, const char *fmt, ...)
+{
+	char timestamp[32];
+	struct timeval tv;
+	struct tm tm;
+
+	gettimeofday(&tv, NULL);
+	localtime_r(&tv.tv_sec, &tm);
+	strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S", &tm);
+
+	fprintf(stderr, "[%s.%03ld] [%s] ", timestamp, tv.tv_usec / 1000, level);
+
+	va_list args;
+	va_start(args, fmt);
+	vfprintf(stderr, fmt, args);
+	va_end(args);
+
+	fprintf(stderr, "\n");
+}
+
 int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
 {
 	vlevel = verbosity;
@@ -59,7 +81,7 @@ int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
 	// Load libwiringPi dynamically
 	wpi_handle = dlopen("libwiringPi.so", RTLD_NOW);
 	if (!wpi_handle) {
-		fprintf(stderr, "Failed to load libwiringPi.so: %s\n", dlerror());
+		log_write("ERROR", "Failed to load libwiringPi.so: %s", dlerror());
 		return 1;
 	}
 
@@ -70,7 +92,7 @@ int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
 	wp_digitalRead = (digitalRead_t)dlsym(wpi_handle, "digitalRead");
 
 	if (!wp_setupGpio || !wp_pinMode || !wp_digitalWrite || !wp_digitalRead) {
-		fprintf(stderr, "Failed to resolve wiringPi symbols: %s\n", dlerror());
+		log_write("ERROR", "Failed to resolve wiringPi symbols: %s", dlerror());
 		dlclose(wpi_handle);
 		wpi_handle = NULL;
 		return 1;
@@ -78,7 +100,7 @@ int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
 
 	// Initialize wiringPi with BCM GPIO numbering
 	if (wp_setupGpio() == -1) {
-		fprintf(stderr, "wiringPiSetupGpio failed\n");
+		log_write("ERROR", "wiringPiSetupGpio failed");
 		dlclose(wpi_handle);
 		wpi_handle = NULL;
 		return 1;
@@ -104,16 +126,20 @@ int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
 
 	if (frequency > 0) {
 		jtag_delay_ns = 500000000UL / frequency; // half-period
+	} else {
+		jtag_delay_ns = 500000000UL / 1000; // default 1 kHz until client sends settck:
 	}
 
 	if (vlevel > 0) {
-		printf("wiringPi JTAG initialized: TCK=GPIO%d TDI=GPIO%d TDO=GPIO%d TMS=GPIO%d",
-		       pin_tck, pin_tdi, pin_tdo, pin_tms);
+		char msg[128];
+		int pos;
+		pos = snprintf(msg, sizeof(msg), "wiringPi JTAG initialized: TCK=GPIO%d TDI=GPIO%d TDO=GPIO%d TMS=GPIO%d",
+		               pin_tck, pin_tdi, pin_tdo, pin_tms);
 		if (pin_trstb >= 0)
-			printf(" TRSTB=GPIO%d", pin_trstb);
+			pos += snprintf(msg + pos, sizeof(msg) - pos, " TRSTB=GPIO%d", pin_trstb);
 		else
-			printf(" TRSTB=disabled");
-		printf("\n");
+			pos += snprintf(msg + pos, sizeof(msg) - pos, " TRSTB=disabled");
+		log_write("INFO", "%s", msg);
 	}
 
 	return 0;
@@ -160,6 +186,21 @@ int io_scan(const unsigned char *TMS, const unsigned char *TDI, unsigned char *T
 	}
 
 	return 0;
+}
+
+void io_tap_reset(void)
+{
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		wp_digitalWrite(pin_tms, HIGH);
+		wp_digitalWrite(pin_tdi, LOW);
+
+		jtag_delay();
+		wp_digitalWrite(pin_tck, HIGH);
+		jtag_delay();
+		wp_digitalWrite(pin_tck, LOW);
+	}
 }
 
 void io_assert_trst(void)

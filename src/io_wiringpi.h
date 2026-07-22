@@ -22,5 +22,6 @@ int io_scan(const unsigned char *TMS, const unsigned char *TDI, unsigned char *T
 int io_set_period(unsigned int period);
 void io_assert_trst(void);
 void io_deassert_trst(void);
+void io_tap_reset(void);
 
 #endif
