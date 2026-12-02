@@ -177,6 +177,38 @@ static void log_write(const char *level, const char *fmt, ...)
 	fprintf(stderr, "\n");
 }
 
+// At -vvvv log a one line preview, at -vvvvv log every byte, 32 per line
+// prefixed with the offset.
+static void log_hex(const char *name, const unsigned char *data, int len)
+{
+	int i = 0;
+
+	do
+	{
+		char hex[256];
+		int pos = 0;
+		int end = len;
+
+		if (vlevel > 4)
+		{
+			pos = snprintf(hex, sizeof(hex), "%s# [%04x]", name, i);
+			if (end > i + 32)
+				end = i + 32;
+		}
+		else
+			pos = snprintf(hex, sizeof(hex), "%s#", name);
+
+		// leave room for the truncation marker
+		for (; i < end && pos < (int)sizeof(hex) - 32; ++i)
+			pos += snprintf(hex + pos, sizeof(hex) - pos, " %02x", data[i]);
+
+		if (vlevel <= 4 && i < len)
+			snprintf(hex + pos, sizeof(hex) - pos, " ... (%d bytes total)", len);
+
+		log_write("DEBUG", "%s", hex);
+	} while (vlevel > 4 && i < len);
+}
+
 //
 // handle_data(fd) handles JTAG shift instructions.
 //   To allow multiple programs to access the JTAG chain
@@ -306,16 +338,8 @@ int handle_data(int fd, unsigned long frequency)
 
 			if (vlevel > 3)
 			{
-				int i, pos;
-				char hex[256];
-				pos = snprintf(hex, sizeof(hex), "TMS#");
-				for (i = 0; i < nr_bytes && pos < (int)sizeof(hex) - 4; ++i)
-					pos += snprintf(hex + pos, sizeof(hex) - pos, " %02x", buffer[i]);
-				log_write("DEBUG", "%s", hex);
-				pos = snprintf(hex, sizeof(hex), "TDI#");
-				for (; i < nr_bytes * 2 && pos < (int)sizeof(hex) - 4; ++i)
-					pos += snprintf(hex + pos, sizeof(hex) - pos, " %02x", buffer[i]);
-				log_write("DEBUG", "%s", hex);
+				log_hex("TMS", buffer, nr_bytes);
+				log_hex("TDI", buffer + nr_bytes, nr_bytes);
 			}
 		}
 
@@ -359,14 +383,7 @@ int handle_data(int fd, unsigned long frequency)
 			}
 
 			if (vlevel > 3)
-			{
-				int i, pos;
-				char hex[256];
-				pos = snprintf(hex, sizeof(hex), "TDO#");
-				for (i = 0; i < nr_bytes && pos < (int)sizeof(hex) - 4; ++i)
-					pos += snprintf(hex + pos, sizeof(hex) - pos, " %02x", result[i]);
-				log_write("DEBUG", "%s", hex);
-			}
+				log_hex("TDO", result, nr_bytes);
 		}
 
 		if (write(fd, result, nr_bytes) != nr_bytes)
@@ -428,7 +445,12 @@ int main(int argc, char **argv)
 			break;
 		case '?':
 			fprintf(stderr, "usage: %s [-v] [-f frequency] [-p port] [-c tck] [-d tdi] [-o tdo] [-m tms] [-t trstb] [-r]\n\n", *argv);
-			fprintf(stderr, "          -v: verbosity, increase verbosity by adding more v's\n");
+			fprintf(stderr, "          -v: verbosity, repeat for more, each level includes the ones before\n");
+			fprintf(stderr, "              -v     connections, getinfo and settck commands\n");
+			fprintf(stderr, "              -vv    shift commands and JTAG state\n");
+			fprintf(stderr, "              -vvv   bit and byte count of each shift\n");
+			fprintf(stderr, "              -vvvv  preview of TMS, TDI and TDO data\n");
+			fprintf(stderr, "              -vvvvv full TMS, TDI and TDO data (very large and slow)\n");
 			fprintf(stderr, "          -f: frequency in Hz, force TCK frequency. Set to 0 to use client settck commands. (default = 0)\n");
 			fprintf(stderr, "          -p: TCP port, TCP port to listen for connections from client (default = %d)\n", port);
 			fprintf(stderr, "          -c: BCM GPIO pin for TCK (default = %d)\n", DEFAULT_TCK);

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Fixed the `TDI#` dump showing TMS bytes for large shifts. `-vvvv` now marks
+truncated dumps, and the new `-vvvvv` level logs shift data in full (very large
+output and slower transfers; redirect stderr to a file).
+
 ## 2026-07-22
 
 This release hardens the server against client disconnects, protocol errors,

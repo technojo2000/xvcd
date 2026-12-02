@@ -86,7 +86,8 @@ zig build
 ## Usage
 
 ```bash
--v           Increase verbosity (repeat for more: -vvvv)
+-v           Increase verbosity (repeat for more: -vvvv previews shift data,
+             -vvvvv logs it in full; very large and slow, redirect stderr)
 -f <freq>    Force TCK frequency in Hz (0 = set by client, default)
 -p <port>    TCP port (default: 2542)
 -c <gpio>    BCM GPIO pin for TCK (default: 26)
