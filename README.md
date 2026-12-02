@@ -83,6 +83,23 @@ make clean && make
 zig build
 ```
 
+## Releases
+
+Pushing a tag starting with `v` builds the Linux aarch64 binary on GitHub Actions
+(using `./build.sh`, which needs Docker and can be run locally) and publishes it with `SHA256SUMS.txt` on the releases page.
+
+```bash
+git tag v0.0.3
+git push origin v0.0.3
+```
+
+To verify a download, put both files in the same folder, then:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+chmod +x xvcd-*-linux-aarch64
+```
+
 ## Usage
 
 ```bash
