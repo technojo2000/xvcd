@@ -103,8 +103,12 @@ chmod +x xvcd-*-linux-aarch64
 ## Usage
 
 ```bash
--v           Increase verbosity (repeat for more: -vvvv previews shift data,
-             -vvvvv logs it in full; very large and slow, redirect stderr)
+-v           Increase verbosity, repeat for more (each level includes the previous):
+               -v     connections, getinfo/settck, TCK calibration and limits
+               -vv    shift commands and JTAG state
+               -vvv   bit and byte count of each shift
+               -vvvv  preview of TMS, TDI and TDO data
+               -vvvvv full TMS, TDI and TDO data (very large and slow, redirect stderr)
 -f <freq>    Force TCK frequency in Hz (0 = set by client, default)
 -p <port>    TCP port (default: 2542)
 -c <gpio>    BCM GPIO pin for TCK (default: 26)
@@ -114,6 +118,38 @@ chmod +x xvcd-*-linux-aarch64
 -t <gpio>    BCM GPIO pin for TRSTB (active-low TRST, default: 27)
 -r           Reset all pins to tristate (input) and exit immediately
 ```
+
+## TCK Timing
+
+The client sets the TCK speed with the XVC `settck:` command, which carries the
+period in nanoseconds (OpenOCD converts `adapter speed` in kHz, so 1000 kHz is
+sent as 1000 ns). Until a client sends one, TCK runs at 1 kHz. `-f` forces a
+fixed frequency instead and makes xvcd ignore `settck:`.
+
+Each clock edge busy-waits on `CLOCK_MONOTONIC` until a deadline counted from
+the previous edge, so the time spent in GPIO calls is part of the period rather
+than added to it. Delays of 100 µs or more (5 kHz and below) sleep for most of
+the wait and spin only for the last 80 µs. While shifting, xvcd keeps one CPU
+core busy.
+
+At startup xvcd measures how fast it can run one TCK cycle with no delay
+(toggling TDI, not TCK, so the target sees no clock edges). With `-v` it prints:
+
+```text
+[INFO] GPIO calibration: fastest TCK cycle is 2417 ns, max TCK ~413.7 kHz
+```
+
+Requests faster than this are limited to it, and xvcd replies to `settck:` with
+the period it will actually use, so the client reports the real speed. With
+`-v` a limited request is logged:
+
+```text
+[INFO] settck: 1000 ns requested, limited to 2417 ns (fastest the GPIO allows)
+```
+
+The maximum depends on the Pi and on wiringPi's GPIO speed. Check TCK
+(GPIO 26) with a scope when trying a new speed, as faster clocks are more
+sensitive to wiring.
 
 ## Testing
 

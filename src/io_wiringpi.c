@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <sys/time.h>
 
 #include "io_wiringpi.h"
@@ -35,16 +36,38 @@ static digitalWrite_t wp_digitalWrite;
 static digitalRead_t wp_digitalRead;
 
 static int vlevel = 0;
-static unsigned int jtag_delay_ns = 0;
+static unsigned int half_period_ns = 0; // requested TCK half-period
+static unsigned int min_period_ns = 0;  // fastest full TCK period, from calibration
+static unsigned int period_ns = 0;      // TCK period in use
 
-static inline void jtag_delay(void)
+// Delays at least this long sleep for most of the wait to save CPU; the
+// rest is always spun, because nanosleep usually overshoots by tens of us.
+#define SLEEP_THRESHOLD_NS 100000
+#define SPIN_MARGIN_NS     80000
+
+static inline uint64_t now_ns(void)
 {
-	if (jtag_delay_ns > 0) {
-		struct timespec ts;
-		ts.tv_sec = 0;
-		ts.tv_nsec = jtag_delay_ns;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+// Wait until the absolute time deadline. Deadlines are advanced from the
+// previous edge, not from "now", so time spent in GPIO calls is absorbed
+// into the delay instead of being added to it.
+static inline void wait_until(uint64_t deadline)
+{
+	uint64_t t = now_ns();
+
+	if (t >= deadline)
+		return;
+	if (deadline - t >= SLEEP_THRESHOLD_NS) {
+		uint64_t sleep = deadline - t - SPIN_MARGIN_NS;
+		struct timespec ts = { sleep / 1000000000ULL, sleep % 1000000000ULL };
 		nanosleep(&ts, NULL);
 	}
+	while (now_ns() < deadline)
+		;
 }
 
 static void log_write(const char *level, const char *fmt, ...)
@@ -65,6 +88,33 @@ static void log_write(const char *level, const char *fmt, ...)
 	va_end(args);
 
 	fprintf(stderr, "\n");
+}
+
+// Measure the time one TCK cycle takes with no delay: the GPIO calls of
+// io_scan (4 writes and a read) plus its two clock reads. TDI is written instead of TCK, so the target sees no clock
+// edges and its TAP state is not disturbed.
+static unsigned int calibrate(void)
+{
+	const int cycles = 20000;
+	uint64_t best = UINT64_MAX;
+	int run, i;
+
+	for (run = 0; run < 3; run++) {
+		uint64_t start = now_ns();
+		for (i = 0; i < cycles; i++) {
+			wp_digitalWrite(pin_tdi, i & 1);
+			wp_digitalWrite(pin_tdi, i & 1);
+			wait_until(0);
+			wp_digitalWrite(pin_tdi, i & 1);
+			wait_until(0);
+			(void)wp_digitalRead(pin_tdo);
+			wp_digitalWrite(pin_tdi, LOW);
+		}
+		uint64_t elapsed = now_ns() - start;
+		if (elapsed < best)
+			best = elapsed;
+	}
+	return (unsigned int)((best + cycles - 1) / cycles);
 }
 
 int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
@@ -124,11 +174,17 @@ int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
 	wp_digitalWrite(pin_tdi, LOW);
 	wp_digitalWrite(pin_tms, HIGH);
 
-	if (frequency > 0) {
-		jtag_delay_ns = 500000000UL / frequency; // half-period
-	} else {
-		jtag_delay_ns = 500000000UL / 1000; // default 1 kHz until client sends settck:
-	}
+	min_period_ns = calibrate();
+	if (min_period_ns == 0)
+		min_period_ns = 1;
+	if (vlevel > 0)
+		log_write("INFO", "GPIO calibration: fastest TCK cycle is %u ns, max TCK ~%.1f kHz",
+		          min_period_ns, 1e6 / min_period_ns);
+
+	// Forced frequency, or 1 kHz until the client sends settck:
+	io_set_period(frequency > 0 ? (unsigned int)(1000000000UL / frequency) : 1000000);
+	if (frequency > 0 && vlevel > 0)
+		log_write("INFO", "TCK period %u ns requested, %u ns achievable", (unsigned int)(1000000000UL / frequency), period_ns);
 
 	if (vlevel > 0) {
 		char msg[128];
@@ -150,18 +206,33 @@ int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity)
 // return: if error, return an error code < 0
 //         if success, return the actual period in ns
 //
+//         which is never shorter than the calibrated minimum
+//
 int io_set_period(unsigned int period)
 {
-	jtag_delay_ns = period / 2;
+	if (period < min_period_ns)
+		period = min_period_ns;
+	if (period > 0x7fffffff)
+		period = 0x7fffffff;
+	period_ns = period;
+	half_period_ns = period / 2;
 	return (int)period;
+}
+
+int io_get_period(void)
+{
+	return (int)period_ns;
 }
 
 int io_scan(const unsigned char *TMS, const unsigned char *TDI, unsigned char *TDO, int bits)
 {
 	int i;
 
+	uint64_t t;
+
 	memset(TDO, 0, (bits + 7) / 8);
 
+	t = now_ns();
 	for (i = 0; i < bits; i++) {
 		int tms = !!(TMS[i / 8] & (1 << (i & 7)));
 		int tdi = !!(TDI[i / 8] & (1 << (i & 7)));
@@ -170,12 +241,14 @@ int io_scan(const unsigned char *TMS, const unsigned char *TDI, unsigned char *T
 		wp_digitalWrite(pin_tms, tms);
 		wp_digitalWrite(pin_tdi, tdi);
 
-		jtag_delay();
+		t += half_period_ns;
+		wait_until(t);
 
 		// Rising edge of TCK
 		wp_digitalWrite(pin_tck, HIGH);
 
-		jtag_delay();
+		t += half_period_ns;
+		wait_until(t);
 
 		// Read TDO on rising edge
 		if (wp_digitalRead(pin_tdo))
@@ -191,14 +264,17 @@ int io_scan(const unsigned char *TMS, const unsigned char *TDI, unsigned char *T
 void io_tap_reset(void)
 {
 	int i;
+	uint64_t t = now_ns();
 
 	for (i = 0; i < 5; i++) {
 		wp_digitalWrite(pin_tms, HIGH);
 		wp_digitalWrite(pin_tdi, LOW);
 
-		jtag_delay();
+		t += half_period_ns;
+		wait_until(t);
 		wp_digitalWrite(pin_tck, HIGH);
-		jtag_delay();
+		t += half_period_ns;
+		wait_until(t);
 		wp_digitalWrite(pin_tck, LOW);
 	}
 }

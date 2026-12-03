@@ -20,6 +20,7 @@ void io_close(void);
 int io_init(jtag_pins_t *pins, unsigned long frequency, int verbosity);
 int io_scan(const unsigned char *TMS, const unsigned char *TDI, unsigned char *TDO, int bits);
 int io_set_period(unsigned int period);
+int io_get_period(void);
 void io_assert_trst(void);
 void io_deassert_trst(void);
 void io_tap_reset(void);

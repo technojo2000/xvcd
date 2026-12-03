@@ -263,6 +263,8 @@ int handle_data(int fd, unsigned long frequency)
 			if (frequency == 0)
 			{
 				actPeriod = io_set_period((unsigned int)period);
+				if (vlevel > 0 && actPeriod > period)
+					log_write("INFO", "settck: %d ns requested, limited to %d ns (fastest the GPIO allows)", period, actPeriod);
 
 				if (actPeriod < 0)
 				{
@@ -273,8 +275,8 @@ int handle_data(int fd, unsigned long frequency)
 			else
 			{
 				saved_client_period = period;
-				actPeriod = 1000000000 / frequency;
-				log_write("DEBUG", "TCK period overridden (%lu Hz), client requested %d ns", frequency, period);
+				actPeriod = io_get_period();
+				log_write("DEBUG", "TCK period overridden (%d ns), client requested %d ns", actPeriod, period);
 			}
 
 			putInt32(result, actPeriod);
